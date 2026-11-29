@@ -1,0 +1,55 @@
+Fix a three-thread deadlock between the slave thread and relay threads (sw1, 2026-11-29).
+
+The slave thread holds relay_lock while relay_check_streams()/check_relay_stream() join
+finished relay threads. A relay thread that finished successfully sets relay->cleanup and
+then calls slave_rebuild_mounts(), which takes _slave_mutex. A relay thread whose upstream
+failed took _slave_mutex and then waited for relay_lock. When the slave thread joined the
+finished relay while the failed one held _slave_mutex, none of the three could continue:
+the slave thread waited for the join, the finished relay for _slave_mutex, the failed relay
+for relay_lock. From then on every source login (connection_complete_source ->
+slave_rebuild_mounts) blocked the connection handler, so no new client was ever served;
+their sockets piled up until the global client limit refused everyone with 503.
+
+The failure path only needs _slave_mutex to read max_interval. Read it, release the mutex,
+then take relay_lock alone. No code path holds _slave_mutex while waiting for relay_lock
+any more.
+
+Seen on sw1: eu-stack of the hung icecast showed the slave thread in thread_join from
+relay_check_streams, 43 relay threads in pthread_mutex_lock under start_relay_stream, and
+the connection handler in slave_rebuild_mounts. Reproduced with a stress test (40 relays to
+a closed port, 40 to a short-lived upstream, a source PUT probe every second): unpatched
+deadlocked 3/3 within 16-27 s, patched survived 3/3 runs of 300 s.
+
+--- a/src/slave.c
++++ b/src/slave.c
+@@ -400,6 +400,7 @@
+     relay_t *relay = arg;
+     source_t *src = relay->source;
+     client_t *client;
++    unsigned int interval;
+ 
+     ICECAST_LOG_INFO("Starting relayed source at mountpoint \"%s\"", relay->config->localmount);
+     do {
+@@ -466,14 +467,19 @@
+ 
+     source_clear_source(relay->source);
+ 
+-    /* cleanup relay, but prevent this relay from starting up again too soon */
++    /* cleanup relay, but prevent this relay from starting up again too soon.
++     * Never hold _slave_mutex while waiting for relay_lock: the slave thread holds relay_lock
++     * while it joins finished relay threads, and a finishing relay thread needs _slave_mutex
++     * (slave_rebuild_mounts) -- holding both here closes a three-thread deadlock. */
+     thread_mutex_lock(&_slave_mutex);
++    interval = max_interval;
++    thread_mutex_unlock(&_slave_mutex);
++
+     thread_mutex_lock(&(config_locks()->relay_lock));
+     relay->source->on_demand = 0;
+-    relay->start = time(NULL) + max_interval;
++    relay->start = time(NULL) + interval;
+     relay->cleanup = 1;
+     thread_mutex_unlock(&(config_locks()->relay_lock));
+-    thread_mutex_unlock(&_slave_mutex);
+ 
+     return NULL;
+ }

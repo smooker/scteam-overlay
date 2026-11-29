@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# Copyright 1999-2026 Gentoo Foundation
+# Distributed under the terms of the GNU General Public License v2
+#
+# supervise-daemon: icecast is restarted 5 s after it dies (respawn_max=0: no limit).
+# retry: a stop that SIGTERM cannot end within 30 s is finished with SIGKILL -- a hung icecast
+# (main thread stuck in slave_shutdown) otherwise outlives the stop and keeps its sockets.
+
+extra_started_commands="reload"
+supervisor="supervise-daemon"
+pidfile="/run/icecast.pid"
+command="/usr/bin/icecast"
+command_args="-c /etc/icecast2/icecast.xml"
+command_user="${USER:-icecast}:${GROUP:-icecast}"
+respawn_delay=5
+respawn_max=0
+retry="TERM/30/KILL/5"
+
+depend() {
+	need net
+}
+
+reload() {
+	ebegin "Reloading Icecast2 configuration"
+	supervise-daemon "${RC_SVCNAME}" --signal HUP
+	eend $?
+}

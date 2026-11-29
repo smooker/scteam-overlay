@@ -44,6 +44,7 @@ S="${WORKDIR}/${P%%-r*}"
 
 PATCHES=(
 	"${FILESDIR}/${P%%-r*}-xmlsanitize-metadata.patch"
+	"${FILESDIR}/${P%%-r*}-relay-deadlock.patch"
 )
 
 src_prepare() {
@@ -81,7 +82,7 @@ src_install() {
 	rm -r "${ED}"/usr/share/doc/icecast || die
 	rm -r "${ED}"/usr/share/icecast/doc || die
 
-	newinitd "${FILESDIR}"/${PN}.initd-r1 ${PN}
+	newinitd "${FILESDIR}"/${PN}.initd-r2 ${PN}
 	systemd_newunit "${FILESDIR}"/${PN}.service-r1 ${PN}.service
 
 	insinto /etc/icecast2
