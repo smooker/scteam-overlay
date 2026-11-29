@@ -222,6 +222,9 @@ src_prepare() {
 	eapply "${FILESDIR}"/${PN}-12.3.3-sighup-sp-mem-root.patch
 	# SCteam: server push -- LISTEN / UNLISTEN / NOTIFY (mariadb-notify)
 	eapply "${FILESDIR}"/${PN}-12.3.3-server-push.patch
+	# the release tarball ships a parser generated from the unpatched sql_yacc.yy, and sql/ comes before the
+	# build directory in the include path: remove it, so that bison generates it from the patched grammar
+	rm -f sql/yy_{mariadb,oracle}.{cc,hh} || die
 
 	eapply_user
 
