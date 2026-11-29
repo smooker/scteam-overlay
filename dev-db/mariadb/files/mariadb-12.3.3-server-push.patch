@@ -257,10 +257,10 @@ index 99012e61..2cf6fd27 100644
  }
 diff --git a/sql/server_push.cc b/sql/server_push.cc
 new file mode 100644
-index 00000000..bea1d77b
+index 00000000..ac6c04dc
 --- /dev/null
 +++ b/sql/server_push.cc
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,598 @@
 +/*
 +  Server push. SCteam, mariadb-notify. See server_push.h.
 +*/
@@ -282,6 +282,8 @@ index 00000000..bea1d77b
 +#include <mutex>
 +#include <string>
 +#include <unordered_map>
++#include <unordered_set>
++#include <memory>
 +#include <vector>
 +
 +struct Server_push_message
@@ -298,8 +300,8 @@ index 00000000..bea1d77b
 +  THD *thd;
 +  int efd;
 +  std::mutex lock;                               // guards queue
-+  std::vector<std::string> subs;                 // touched only by the session's own thread
-+  std::deque<Server_push_message> queue;
++  std::unordered_set<std::string> subs;          // touched only by the session's own thread
++  std::deque<std::shared_ptr<const Server_push_message>> queue;
 +  bool overflowed= false;                        // the queue holds one session overflow; drop until drained
 +
 +  explicit Server_push_session(THD *t) :thd(t), efd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {}
@@ -307,6 +309,7 @@ index 00000000..bea1d77b
 +};
 +
 +ulong server_push_queue_size= 1000;
++void (*server_push_pool_wake)(THD *thd)= nullptr;
 +
 +/* The registry: channel key -> listening sessions. LOCK_server_push guards it. */
 +static std::mutex LOCK_server_push;
@@ -413,21 +416,45 @@ index 00000000..bea1d77b
 +    DBUG_RETURN(true);
 +  }
 +
++  /*
++    A dot belongs only between the db and the table of a table channel: a free channel with a dot would get the
++    key of a table channel without its SELECT check, and a dot inside a part would alias two tables (review C1).
++  */
++  if (memchr(lex->server_push_channel.str, '.', lex->server_push_channel.length) ||
++      (lex->server_push_db.length && memchr(lex->server_push_db.str, '.', lex->server_push_db.length)))
++  {
++    my_error(ER_SERVER_PUSH_BAD_CHANNEL, MYF(0), lex->server_push_db.length ? lex->server_push_db.str :
++             lex->server_push_channel.str);
++    DBUG_RETURN(true);
++  }
++
 +  StringBuffer<NAME_LEN * 2 + 2> key;
 +  if (lex->server_push_db.length)
 +  {
-+    /* A table channel: SELECT on the base table or view first (no hint of existence without it), then it
-+       must exist. Nothing is opened, so a session's temporary table of that name plays no part. */
++    /*
++      A table channel: SELECT on the base table or view first (no hint of existence without it), then it must
++      exist. Nothing is opened, so a session's temporary table of that name plays no part. Under
++      lower_case_table_names the names are lowered first, as the parser does for a table reference (review I4).
++    */
++    LEX_CSTRING db= lex->server_push_db, name= lex->server_push_channel;
++    char dbbuf[NAME_LEN * 4 + 1], namebuf[NAME_LEN * 4 + 1];
++    if (lower_case_table_names)
++    {
++      db.length= files_charset_info->casedn_z(db.str, db.length, dbbuf, sizeof(dbbuf));
++      db.str= dbbuf;
++      name.length= files_charset_info->casedn_z(name.str, name.length, namebuf, sizeof(namebuf));
++      name.str= namebuf;
++    }
 +    TABLE_LIST tl;
-+    tl.init_one_table(&lex->server_push_db, &lex->server_push_channel, &lex->server_push_channel, TL_READ);
++    tl.init_one_table(&db, &name, &name, TL_READ);
 +    if (check_single_table_access(thd, SELECT_ACL, &tl, false))
 +      DBUG_RETURN(true);
-+    if (!ha_table_exists(thd, &lex->server_push_db, &lex->server_push_channel))
++    if (!ha_table_exists(thd, &db, &name))
 +    {
-+      my_error(ER_SERVER_PUSH_NO_TABLE, MYF(0), lex->server_push_db.str, lex->server_push_channel.str);
++      my_error(ER_SERVER_PUSH_NO_TABLE, MYF(0), db.str, name.str);
 +      DBUG_RETURN(true);
 +    }
-+    table_channel_key(lex->server_push_db, lex->server_push_channel, &key);
++    table_channel_key(db, name, &key);
 +  }
 +  else
 +    key.copy(lex->server_push_channel.str, lex->server_push_channel.length, &my_charset_bin);
@@ -445,13 +472,18 @@ index 00000000..bea1d77b
 +  }
 +  Server_push_session *s= thd->server_push;
 +  std::string k(key.ptr(), key.length());
-+  if (std::find(s->subs.begin(), s->subs.end(), k) != s->subs.end())
++  if (s->subs.count(k))
 +    DBUG_RETURN(false);                          // listening already
++  if (s->subs.size() >= SERVER_PUSH_MAX_LISTENS)  // review C3: bounded per session
++  {
++    my_error(ER_SERVER_PUSH_TOO_MANY_LISTENS, MYF(0), (uint) SERVER_PUSH_MAX_LISTENS);
++    DBUG_RETURN(true);
++  }
 +  {
 +    std::lock_guard<std::mutex> g(LOCK_server_push);
 +    server_push_registry[k].push_back(s);
 +  }
-+  s->subs.push_back(k);
++  s->subs.insert(k);
 +  DBUG_RETURN(false);
 +}
 +
@@ -476,7 +508,7 @@ index 00000000..bea1d77b
 +    key.copy(lex->server_push_channel.str, lex->server_push_channel.length, &my_charset_bin);
 +  std::string k(key.ptr(), key.length());
 +  registry_remove(s, k);
-+  s->subs.erase(std::remove(s->subs.begin(), s->subs.end(), k), s->subs.end());
++  s->subs.erase(k);
 +  DBUG_RETURN(false);
 +}
 +
@@ -486,23 +518,33 @@ index 00000000..bea1d77b
 +  The records of one transaction, in order. At most SERVER_PUSH_TX_CAP + 1 entries are kept per channel: one
 +  more than the cap is enough to know that the channel overflows, and a savepoint's mark (an index into the
 +  log) stays exact, because what is not kept comes after the last kept entry of its channel.
++  The whole log is bounded too (review C3): past SERVER_PUSH_TX_MAX_ENTRIES entries or SERVER_PUSH_TX_MAX_BYTES
++  bytes nothing more is kept and the commit sends one session overflow to every listener instead.
 +*/
 +class Server_push_tx
 +{
 +public:
 +  struct Entry { std::string key, payload; };
++  struct Mark { SAVEPOINT *sv; size_t size; bool overflow_all; };
 +  std::vector<Entry> log;
 +  std::unordered_map<std::string, uint> kept;            // entries in log per key
-+  std::vector<std::pair<SAVEPOINT *, size_t>> marks;
++  size_t bytes= 0;
++  bool overflow_all= false;
++  std::vector<Mark> marks;
 +
-+  void truncate(size_t n)
++  void truncate(size_t n, bool overflow)
 +  {
++    overflow_all= overflow;
 +    if (n >= log.size())
 +      return;
 +    log.resize(n);
 +    kept.clear();
++    bytes= 0;
 +    for (const Entry &e : log)
++    {
 +      kept[e.key]++;
++      bytes+= e.key.size() + e.payload.size();
++    }
 +  }
 +};
 +
@@ -516,13 +558,22 @@ index 00000000..bea1d77b
 +      return true;
 +  }
 +  Server_push_tx *tx= thd->server_push_tx;
++  if (tx->overflow_all)
++    return false;
 +  StringBuffer<NAME_LEN * 2 + 2> key;
 +  server_push_channel_key(channel, channel_length, &key);
 +  std::string k(key.ptr(), key.length());
 +  uint &n= tx->kept[k];
 +  if (n > SERVER_PUSH_TX_CAP)
-+    return false;                                        // overflowing already
++    return false;                                        // this channel overflows already
++  if (tx->log.size() >= SERVER_PUSH_TX_MAX_ENTRIES ||
++      tx->bytes + k.size() + payload_length > SERVER_PUSH_TX_MAX_BYTES)
++  {
++    tx->overflow_all= true;                              // review C3: nothing more is kept
++    return false;
++  }
 +  tx->log.push_back({ k, std::string(payload, payload_length) });
++  tx->bytes+= k.size() + payload_length;
 +  n++;
 +  return false;
 +}
@@ -541,7 +592,7 @@ index 00000000..bea1d77b
 +    if (!(tx= thd->server_push_tx= new (std::nothrow) Server_push_tx))
 +      return;
 +  }
-+  tx->marks.push_back({ sv, tx->log.size() });
++  tx->marks.push_back({ sv, tx->log.size(), tx->overflow_all });
 +}
 +
 +void server_push_rollback_to_savepoint(THD *thd, SAVEPOINT *sv)
@@ -551,13 +602,37 @@ index 00000000..bea1d77b
 +    return;
 +  for (size_t i= tx->marks.size(); i-- > 0; )
 +  {
-+    if (tx->marks[i].first == sv)
++    if (tx->marks[i].sv == sv)
 +    {
-+      tx->truncate(tx->marks[i].second);
++      tx->truncate(tx->marks[i].size, tx->marks[i].overflow_all);
 +      tx->marks.resize(i + 1);                           // sv itself stays: ROLLBACK TO keeps the savepoint
 +      return;
 +    }
 +  }
++}
++
++/* Append m to s's queue (bounded by server_push_queue_size); LOCK_server_push is held. */
++static void server_push_enqueue(Server_push_session *s, const std::shared_ptr<const Server_push_message> &m)
++{
++  static const uint64_t one= 1;
++  {
++    std::lock_guard<std::mutex> q(s->lock);
++    if (s->overflowed)
++      return;                                    // covered by the overflow already queued
++    if (s->queue.size() >= server_push_queue_size)
++    {
++      s->queue.clear();
++      s->queue.push_back(std::make_shared<const Server_push_message>(
++        Server_push_message{ SERVER_PUSH_SESSION_OVERFLOW, 0, std::string(), std::string() }));
++      s->overflowed= true;
++    }
++    else
++      s->queue.push_back(m);
++  }
++  if (write(s->efd, &one, sizeof(one)) < 0) { /* the counter is full: it is signalled already */ }
++  /* a pool connection is woken through the pool, never through its eventfd in a poll set (review C2) */
++  if (server_push_pool_wake && s->thd->event_scheduler.data)
++    server_push_pool_wake(s->thd);
 +}
 +
 +void server_push_commit(THD *thd)
@@ -566,59 +641,61 @@ index 00000000..bea1d77b
 +  if (!tx)
 +    return;
 +  thd->server_push_tx= nullptr;
-+  if (tx->log.empty())
++  if (tx->log.empty() && !tx->overflow_all)
 +  {
 +    delete tx;
 +    return;
 +  }
 +
-+  /* What the transaction sends: per channel either its distinct payloads in order, or one overflow. */
-+  std::vector<Server_push_message> out;
-+  std::unordered_map<std::string, bool> overflow_sent;
-+  std::vector<std::pair<std::string, std::string>> seen;
-+  for (const Server_push_tx::Entry &e : tx->log)
++  /*
++    What the transaction sends: per channel either its distinct payloads in order, or one channel overflow;
++    or, past the transaction's bound, one session overflow to every listener. Built before the lock, as shared
++    immutable messages: the lock only appends pointers (review I6).
++  */
++  std::vector<std::shared_ptr<const Server_push_message>> out;
++  const bool overflow_all= tx->overflow_all;
++  if (!overflow_all)
 +  {
-+    if (tx->kept[e.key] > SERVER_PUSH_TX_CAP)
++    std::unordered_set<std::string> overflow_sent, seen;  // review C3: hashed, not a linear search
++    for (const Server_push_tx::Entry &e : tx->log)
 +    {
-+      if (!overflow_sent[e.key])
++      if (tx->kept[e.key] > SERVER_PUSH_TX_CAP)
 +      {
-+        overflow_sent[e.key]= true;
-+        out.push_back({ SERVER_PUSH_CHANNEL_OVERFLOW, thd->thread_id, e.key, std::string() });
++        if (overflow_sent.insert(e.key).second)
++          out.push_back(std::make_shared<const Server_push_message>(
++            Server_push_message{ SERVER_PUSH_CHANNEL_OVERFLOW, thd->thread_id, e.key, std::string() }));
++        continue;
 +      }
-+      continue;
++      std::string pair= e.key;
++      pair.push_back('\0');
++      pair.append(e.payload);
++      if (!seen.insert(pair).second)
++        continue;
++      out.push_back(std::make_shared<const Server_push_message>(
++        Server_push_message{ SERVER_PUSH_NOTIFY, thd->thread_id, e.key, e.payload }));
 +    }
-+    auto pair= std::make_pair(e.key, e.payload);
-+    if (std::find(seen.begin(), seen.end(), pair) != seen.end())
-+      continue;
-+    seen.push_back(pair);
-+    out.push_back({ SERVER_PUSH_NOTIFY, thd->thread_id, e.key, e.payload });
 +  }
 +  delete tx;
 +
-+  static const uint64_t one= 1;
 +  std::lock_guard<std::mutex> g(LOCK_server_push);
-+  for (Server_push_message &m : out)
++  if (overflow_all)
 +  {
-+    auto it= server_push_registry.find(m.channel);
++    auto m= std::make_shared<const Server_push_message>(
++      Server_push_message{ SERVER_PUSH_SESSION_OVERFLOW, thd->thread_id, std::string(), std::string() });
++    std::unordered_set<Server_push_session *> done;
++    for (auto &entry : server_push_registry)
++      for (Server_push_session *s : entry.second)
++        if (done.insert(s).second)
++          server_push_enqueue(s, m);
++    return;
++  }
++  for (const auto &m : out)
++  {
++    auto it= server_push_registry.find(m->channel);
 +    if (it == server_push_registry.end())
 +      continue;
 +    for (Server_push_session *s : it->second)
-+    {
-+      {
-+        std::lock_guard<std::mutex> q(s->lock);
-+        if (s->overflowed)
-+          continue;                              // covered by the overflow already queued
-+        if (s->queue.size() >= server_push_queue_size)
-+        {
-+          s->queue.clear();
-+          s->queue.push_back({ SERVER_PUSH_SESSION_OVERFLOW, 0, std::string(), std::string() });
-+          s->overflowed= true;
-+        }
-+        else
-+          s->queue.push_back(m);
-+      }
-+      if (write(s->efd, &one, sizeof(one)) < 0) { /* the counter is full: it is signalled already */ }
-+    }
++      server_push_enqueue(s, m);
 +  }
 +}
 +
@@ -627,21 +704,48 @@ index 00000000..bea1d77b
 +  Server_push_session *s= thd->server_push;
 +  if (!s)
 +    return;
-+  std::deque<Server_push_message> todo;
++  /*
++    Only toward the client that negotiated server push: Protocol_local (the SQL service of a plugin) runs on
++    this THD with the local client's capabilities swapped in; its packets are not ours, the queue waits for the
++    real final packet (review I8).
++  */
++  if (!(thd->client_capabilities & MARIADB_CLIENT_SERVER_PUSH))
++    return;
++  /* The counter first, then the queue: a message queued in between is signalled again (review I1). */
++  uint64_t counter;
++  if (read(s->efd, &counter, sizeof(counter)) < 0) { /* nothing signalled */ }
++  std::deque<std::shared_ptr<const Server_push_message>> todo;
 +  {
 +    std::lock_guard<std::mutex> q(s->lock);
 +    todo.swap(s->queue);
 +    s->overflowed= false;
 +  }
-+  uint64_t counter;
-+  if (read(s->efd, &counter, sizeof(counter)) < 0) { /* nothing signalled */ }
-+  for (const Server_push_message &m : todo)
++  if (todo.empty())
++    return;
++  /*
++    A write to a client that is gone fails in net_real_write, which raises an error. Here that error belongs to
++    no statement (the diagnostics area may hold the last one's status, or the final packet being sent); net.error
++    already marks the connection as broken, so the error is swallowed.
++  */
++  Dummy_error_handler quiet;
++  thd->push_internal_handler(&quiet);
++  for (const auto &m : todo)
 +  {
-+    LEX_CSTRING channel= { m.channel.data(), m.channel.size() };
-+    LEX_CSTRING payload= { m.payload.data(), m.payload.size() };
-+    if (server_push_write(thd, m.kind, m.notifier, channel, payload))
++    LEX_CSTRING channel= { m->channel.data(), m->channel.size() };
++    LEX_CSTRING payload= { m->payload.data(), m->payload.size() };
++    if (server_push_write(thd, m->kind, m->notifier, channel, payload))
 +      break;
 +  }
++  thd->pop_internal_handler();
++}
++
++bool server_push_pending(THD *thd)
++{
++  Server_push_session *s= thd->server_push;
++  if (!s)
++    return false;
++  std::lock_guard<std::mutex> q(s->lock);
++  return !s->queue.empty();
 +}
 +
 +int server_push_eventfd(THD *thd)
@@ -659,6 +763,8 @@ index 00000000..bea1d77b
 +  for (;;)
 +  {
 +    if (vio_pending(vio) > 0)                            // a command is buffered already
++      break;
++    if (thd->net.compress && thd->net.remain_in_buf)     // or already decompressed in net (review I7)
 +      break;
 +    ulonglong now= my_interval_timer();
 +    if (now >= deadline)
@@ -714,6 +820,12 @@ index 00000000..bea1d77b
 +  String *payload= args[1]->val_str(&value_payload);
 +  if ((null_value= (!channel || !payload)))
 +    return 0;
++  if (channel->numchars() > SERVER_PUSH_MAX_CHANNEL_CHARS)            // review C3
++  {
++    my_error(ER_TOO_LONG_IDENT, MYF(0), channel->c_ptr_safe());
++    null_value= true;
++    return 0;
++  }
 +
 +  /* The limit is on what the notifier would receive: its payload in its character_set_results. */
 +  CHARSET_INFO *to= thd->variables.character_set_results;
@@ -749,10 +861,10 @@ index 00000000..bea1d77b
 +}
 diff --git a/sql/server_push.h b/sql/server_push.h
 new file mode 100644
-index 00000000..15389809
+index 00000000..7d41da84
 --- /dev/null
 +++ b/sql/server_push.h
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,111 @@
 +#ifndef SQL_SERVER_PUSH_INCLUDED
 +#define SQL_SERVER_PUSH_INCLUDED
 +/*
@@ -821,6 +933,13 @@ index 00000000..15389809
 +
 +/* The most entries one transaction keeps per channel; one more turns them into one channel overflow. */
 +#define SERVER_PUSH_TX_CAP 100
++/* The whole transaction (review C3): past these, one session overflow to every listener instead of the log. */
++#define SERVER_PUSH_TX_MAX_ENTRIES 10000
++#define SERVER_PUSH_TX_MAX_BYTES (4UL * 1024 * 1024)
++/* The most channels one session may listen on (review C3). */
++#define SERVER_PUSH_MAX_LISTENS 1000
++/* The longest channel name, in characters: a qualified identifier. */
++#define SERVER_PUSH_MAX_CHANNEL_CHARS (NAME_CHAR_LEN * 2 + 1)
 +
 +struct st_savepoint;
 +
@@ -837,6 +956,15 @@ index 00000000..15389809
 +/** Write every queued message of this session as push packets; the session's own thread only. */
 +void server_push_drain(THD *thd);
 +
++/** Messages wait in this session's queue. */
++bool server_push_pending(THD *thd);
++
++/**
++  Set by the generic thread pool: wake an idle pool connection whose queue got a message. Called with
++  LOCK_server_push held, for a session still in the registry. NULL without the pool.
++*/
++extern void (*server_push_pool_wake)(THD *thd);
++
 +/** The session's eventfd, signalled when its queue gets a message; -1 when it does not listen. */
 +int server_push_eventfd(THD *thd);
 +
@@ -849,10 +977,10 @@ index 00000000..15389809
 +
 +#endif /* SQL_SERVER_PUSH_INCLUDED */
 diff --git a/sql/share/errmsg-utf8.txt b/sql/share/errmsg-utf8.txt
-index 57147726..273da7f6 100644
+index 57147726..9cb4cc76 100644
 --- a/sql/share/errmsg-utf8.txt
 +++ b/sql/share/errmsg-utf8.txt
-@@ -12390,3 +12390,9 @@ ER_UNSUPPORTED_DATA_TYPE_ATTRIBUTE
+@@ -12390,3 +12390,13 @@ ER_UNSUPPORTED_DATA_TYPE_ATTRIBUTE
          eng "Data type '%-.64s' doesn't support %s attribute."
  ER_CANT_CREATE_TMP_ALTER_TABLE
          eng "Can't create temporary table for ALTER TABLE %sQ.%sQ (errno: %iE)"
@@ -862,6 +990,10 @@ index 57147726..273da7f6 100644
 +        eng "NOTIFY payload is longer than %u bytes"
 +ER_SERVER_PUSH_NO_TABLE
 +        eng "Cannot LISTEN on %sQ.%sQ: no such table"
++ER_SERVER_PUSH_BAD_CHANNEL
++        eng "Bad channel name %sQ: a free channel has no dot, a table channel is db.table"
++ER_SERVER_PUSH_TOO_MANY_LISTENS
++        eng "A session may listen on at most %u channels"
 diff --git a/sql/sql_class.cc b/sql/sql_class.cc
 index d15a0f23..1f86d64d 100644
 --- a/sql/sql_class.cc
@@ -1165,7 +1297,7 @@ index 93b29217..c27d9957 100644
    {
  retry:
 diff --git a/sql/threadpool_generic.cc b/sql/threadpool_generic.cc
-index d59fa0ee..201e4c6f 100644
+index d59fa0ee..6bd8a980 100644
 --- a/sql/threadpool_generic.cc
 +++ b/sql/threadpool_generic.cc
 @@ -16,6 +16,7 @@
@@ -1176,91 +1308,99 @@ index d59fa0ee..201e4c6f 100644
  #include "mariadb.h"
  #include <violite.h>
  #include <sql_priv.h>
-@@ -493,7 +494,12 @@ static void queue_put(thread_group_t *thread_group, native_event *ev, int cnt)
-   ulonglong now= threadpool_exact_stats?microsecond_interval_timer():pool_timer.current_microtime;
+@@ -116,6 +117,7 @@ static pool_timer_t pool_timer;
+ 
+ static void queue_put(thread_group_t *thread_group, TP_connection_generic *connection);
+ static void queue_put(thread_group_t *thread_group, native_event *ev, int cnt);
++static void tp_push_wake(THD *thd);
+ static int  wake_thread(thread_group_t *thread_group,bool due_to_stall);
+ static int  wake_or_create_thread(thread_group_t *thread_group, bool due_to_stall=false);
+ static int  create_worker(thread_group_t *thread_group, bool due_to_stall);
+@@ -494,6 +496,11 @@ static void queue_put(thread_group_t *thread_group, native_event *ev, int cnt)
    for(int i=0; i < cnt; i++)
    {
--    TP_connection_generic *c = (TP_connection_generic *)native_event_get_userdata(&ev[i]);
-+    /* server push (SCteam): an eventfd event carries the connection pointer with its lowest bit set */
-+    uintptr_t u= (uintptr_t) native_event_get_userdata(&ev[i]);
-+    TP_connection_generic *c = (TP_connection_generic *) (u & ~(uintptr_t) 1);
-+    if (c->busy.exchange(true))
-+      continue;   /* queued or running already; start_io() re-arms both descriptors, a ready one fires again */
-+    c->push_event= (u & 1) != 0;
+     TP_connection_generic *c = (TP_connection_generic *)native_event_get_userdata(&ev[i]);
++    /* server push (SCteam): queued by a push wake-up already; start_io() re-arms the socket, a ready one fires again */
++    if (c->scheduled)
++      continue;
++    c->scheduled= true;
++    c->push_event= false;
      c->enqueue_time= now;
      thread_group->queues[c->priority].push_back(c);
    }
-@@ -1480,6 +1486,14 @@ static int change_group(TP_connection_generic *c,
-     io_poll_disassociate_fd(old_group->pollfd,c->fd);
-     c->bound_to_poll_descriptor= false;
-   }
-+#ifndef _WIN32
-+  if (c->push_bound)                    /* server push (SCteam) */
-+  {
-+    if (c->thd && server_push_eventfd(c->thd) >= 0)
-+      io_poll_disassociate_fd(old_group->pollfd, server_push_eventfd(c->thd));
-+    c->push_bound= false;
-+  }
-+#endif
-   c->thread_group->connection_count--;
-   mysql_mutex_unlock(&old_group->mutex);
- 
-@@ -1497,6 +1511,7 @@ static int change_group(TP_connection_generic *c,
- 
- int TP_connection_generic::start_io()
- {
-+  busy= false;                          /* server push (SCteam): idle from here on; see queue_put() */
-   /*
-     Usually, connection will stay in the same group for the entire
-     connection's life. However, we do allow group_count to
-@@ -1519,6 +1534,28 @@ int TP_connection_generic::start_io()
+@@ -1519,16 +1526,52 @@ int TP_connection_generic::start_io()
      }
    }
  
-+#ifndef _WIN32
-+  /* server push (SCteam): a listening session also waits on its eventfd, tagged by the lowest bit */
-+  if (thd)
-+  {
-+    int pfd= server_push_eventfd(thd);
-+    if (pfd >= 0)
-+    {
-+      void *tag= (void *) ((uintptr_t) this | 1);
-+      int r;
-+      if (push_bound)
-+        r= io_poll_start_read(thread_group->pollfd, pfd, tag, OPTIONAL_IO_POLL_READ_PARAM);
-+      else
-+      {
-+        push_bound= true;
-+        r= io_poll_associate_fd(thread_group->pollfd, pfd, tag, OPTIONAL_IO_POLL_READ_PARAM);
-+      }
-+      if (r)
-+        return -1;
-+    }
-+  }
-+#endif
++  /*
++    server push (SCteam): idle from here on. `scheduled` (guarded by the group mutex) is what keeps a socket
++    event and a push wake-up from queueing this connection twice; the eventfd is never in the poll set
++    (review C2): a commit wakes an idle connection through tp_push_wake() under the group mutex.
++  */
++  mysql_mutex_lock(&thread_group->mutex);
++  scheduled= false;
++  mysql_mutex_unlock(&thread_group->mutex);
 +
++  int ret;
    /*
      Bind to poll descriptor if not yet done.
    */
+   if (!bound_to_poll_descriptor)
+   {
+     bound_to_poll_descriptor= true;
+-    return io_poll_associate_fd(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
++    ret= io_poll_associate_fd(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
+   }
++  else
++    ret= io_poll_start_read(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
++
++  /* pushes queued while this command ran, after its last drain: nobody else will wake us for them */
++  if (!ret && thd && server_push_pending(thd))
++    tp_push_wake(thd);
++  return ret;
++}
+ 
+-  return io_poll_start_read(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
++/*
++  server push (SCteam): a commit queued a message for this pool connection. Queue the connection unless it is
++  queued or running already (then its final packet or its start_io() takes the message). Called with
++  LOCK_server_push held, so the connection cannot go away meanwhile (its session leaves the registry first).
++*/
++static void tp_push_wake(THD *thd)
++{
++  TP_connection_generic *c= (TP_connection_generic *) thd->event_scheduler.data;
++  if (!c)
++    return;
++  thread_group_t *group= c->thread_group;
++  mysql_mutex_lock(&group->mutex);
++  if (!c->scheduled && !group->shutdown)
++  {
++    c->scheduled= true;
++    c->push_event= true;
++    queue_put(group, c);
++  }
++  mysql_mutex_unlock(&group->mutex);
+ }
+ 
+ 
+@@ -1589,6 +1632,7 @@ TP_pool_generic::TP_pool_generic() = default;
+ 
+ int TP_pool_generic::init()
+ {
++  server_push_pool_wake= tp_push_wake;            /* server push (SCteam) */
+   DBUG_ENTER("TP_pool_generic::TP_pool_generic");
+   threadpool_max_size= MY_MAX(threadpool_size, 128);
+   all_groups= (thread_group_t *)
 diff --git a/sql/threadpool_generic.h b/sql/threadpool_generic.h
-index b7a35b7c..587f4834 100644
+index b7a35b7c..ca568dc6 100644
 --- a/sql/threadpool_generic.h
 +++ b/sql/threadpool_generic.h
-@@ -20,6 +20,7 @@
- #include <mysqld.h>
- #include <threadpool.h>
- #include <violite.h>
-+#include <atomic>
- 
- #ifdef _WIN32
- #include <windows.h>
-@@ -89,6 +90,9 @@ struct TP_connection_generic :public TP_connection
+@@ -89,6 +89,8 @@ struct TP_connection_generic :public TP_connection
    ulonglong enqueue_time;
    TP_file_handle fd;
    bool bound_to_poll_descriptor;
-+  /* server push (SCteam): the eventfd is in the group's poll set; busy = queued or running */
-+  bool push_bound= false;
-+  std::atomic<bool> busy{false};
++  /* server push (SCteam): queued or running (guarded by the group mutex); see start_io(), tp_push_wake() */
++  bool scheduled= false;
    int waiting;
    bool fix_group;
  #ifdef _WIN32

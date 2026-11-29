@@ -111,7 +111,7 @@ index 7589850..98178b1 100644
  ENDIF()
  
 diff --git a/libmariadb/mariadb_lib.c b/libmariadb/mariadb_lib.c
-index 047c56f..16a373b 100644
+index 047c56f..27d9c1e 100644
 --- a/libmariadb/mariadb_lib.c
 +++ b/libmariadb/mariadb_lib.c
 @@ -154,6 +154,7 @@ static void mysql_close_memory(MYSQL *mysql);
@@ -166,7 +166,7 @@ index 047c56f..16a373b 100644
    default:
      va_end(ap);
      SET_CLIENT_ERROR(mysql, CR_NOT_IMPLEMENTED, SQLSTATE_UNKNOWN, 0);
-@@ -4948,6 +4972,91 @@ int STDCALL mysql_reset_connection(MYSQL *mysql)
+@@ -4948,6 +4972,108 @@ int STDCALL mysql_reset_connection(MYSQL *mysql)
    return 0;
  }
  
@@ -233,6 +233,19 @@ index 047c56f..16a373b 100644
 +    return -1;
 +  if (!(mysql->extension->mariadb_client_flag & (MARIADB_CLIENT_SERVER_PUSH >> 32)))
 +    return 0;
++  /* only between commands: a pending result (rows, or more result sets) is not ours to read (review C4) */
++  if (mysql->status != MYSQL_STATUS_READY || (mysql->server_status & SERVER_MORE_RESULTS_EXIST))
++    return 0;
++  {
++  /*
++    poll() saw bytes, not a whole packet: the read below may wait for the rest. Bound that wait to 10 s when the
++    connection has no read timeout of its own, so that a GUI thread cannot hang on a stalled packet (review I11).
++  */
++  MARIADB_PVIO *pvio= mysql->net.pvio;
++  int saved_ms= pvio->timeout[PVIO_READ_TIMEOUT];
++  my_bool bounded= saved_ms <= 0 || saved_ms > 10000;
++  if (bounded)
++    ma_pvio_set_timeout(pvio, PVIO_READ_TIMEOUT, 10);
 +  while (push_input_waiting(mysql))
 +  {
 +    ulong len= ma_net_read(&mysql->net);
@@ -247,9 +260,13 @@ index 047c56f..16a373b 100644
 +    {
 +      /* anything else while idle breaks the protocol: the server sends only push packets then */
 +      my_set_error(mysql, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
-+      return -1;
++      count= -1;
++      break;
 +    }
 +    count++;
++  }
++  if (bounded && mysql->net.pvio)
++    ma_pvio_set_timeout(mysql->net.pvio, PVIO_READ_TIMEOUT, saved_ms > 0 ? saved_ms / 1000 : 0);
 +  }
 +  return count;
 +}
