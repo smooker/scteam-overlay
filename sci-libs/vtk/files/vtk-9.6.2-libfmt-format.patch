@@ -1,0 +1,22 @@
+https://bugs.gentoo.org/985716
+
+fmt::format moved out of fmt/core.h into fmt/format.h in libfmt 11
+(fmtlib commit 4331abed26bb3bbbfb80957ec9a8c015b5d00a8b).  The bundled
+ioss still includes only fmt/core.h, so every fmt::format call in
+Ioex_Internals.C fails to compile against dev-libs/libfmt-11 and later:
+
+  error: 'format' is not a member of 'fmt'
+
+Patch by Michael Brakemeier, attachment 973932 on that bug.
+
+--- a/ThirdParty/ioss/vtkioss/exodus/Ioex_Internals.C
++++ b/ThirdParty/ioss/vtkioss/exodus/Ioex_Internals.C
+@@ -7,7 +7,7 @@
+ #include "exodus/Ioex_Internals.h" // for Internals, ElemBlock, etc
+ #include "exodus/Ioex_Utils.h"
+ #include "vtk_fmt.h"
+-#include VTK_FMT(fmt/core.h)
++#include VTK_FMT(fmt/format.h)
+ 
+ #include "Ioss_ElementTopology.h"
+ #include "Ioss_GroupingEntity.h"
